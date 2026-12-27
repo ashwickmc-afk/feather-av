@@ -1,0 +1,6 @@
+# Pinned to the GNU toolchain: it ships a self-contained MinGW linker, so no
+# Visual Studio Build Tools / Windows SDK download is required for user-mode work.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,23 @@
+[package]
+name = "fgui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "feather-app"
+
+[[bin]]
+name = "feather-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "feather-wsc"
+path = "src/bin/feather-wsc.rs"
+
+[dependencies]
+fcore = { path = "../../crates/fcore" }
+fsig = { path = "../../crates/fsig" }
+fengine = { path = "../../crates/fengine" }
+
+[lints.rust]
+unsafe_code = "allow"
