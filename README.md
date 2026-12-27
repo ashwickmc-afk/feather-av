@@ -10,6 +10,55 @@ Phase 1: signature scanner, CLI, and a tray app with user-mode real-time quarant
 
 Feather AV is pre-1.0; flags, paths, and on-disk formats may still change.
 
+## Install and use
+
+There are no prebuilt releases or installers yet; you build from source.
+
+Prerequisites: Windows 11 x64, git, and rustup from https://rustup.rs/. Visual Studio Build Tools and the Windows SDK are not needed; the pinned `x86_64-pc-windows-gnu` toolchain ships its own linker.
+
+```powershell
+git clone https://github.com/ashwickmc-afk/feather-av.git
+cd feather-av
+cargo build --release --locked
+```
+
+The first build downloads the pinned toolchain and crates. It produces three binaries under `target\release\`:
+
+| Binary | Purpose |
+|---|---|
+| `feather.exe` | Command-line scanner |
+| `feather-app.exe` | Tray app |
+| `feather-wsc.exe` | Test-VM helper, not needed for normal use |
+
+There is no installer. To keep the binaries somewhere permanent, copy them to a folder such as `%LOCALAPPDATA%\Programs\FeatherAV` and run them from there. **Start with Windows** records the current executable path, so move `feather-app.exe` before enabling it.
+
+Keep Microsoft Defender enabled. Feather AV runs in shadow mode and is not a Defender replacement. `feather-wsc.exe` is for disposable test VMs only; normal use never needs it (see [WSC helper](#wsc-helper-test-vms-only)).
+
+### CLI quick start
+
+```powershell
+.\target\release\feather.exe version
+.\target\release\feather.exe scan <path> --db rules\hashes.txt
+```
+
+The repository ships `rules\hashes.txt` empty, so add SHA-256 entries to it or to your own file first (one digest per line, optional label after whitespace, lines starting with `#` ignored). Exit codes are `0` clean, `1` detections, `2` failed or incomplete. `--allow-empty-db` permits a blind coverage test only. See [CLI](#cli) for the full flag table and [Signature database](#signature-database) for the file format.
+
+### Tray app quick start
+
+```powershell
+.\target\release\feather-app.exe
+```
+
+First launch creates `%LOCALAPPDATA%\FeatherAV`. The signature database is `%LOCALAPPDATA%\FeatherAV\hashes.txt`; copy `rules\hashes.txt` there and add hashes. A missing or empty database refuses scans until it has entries, unless **Allow scans with an empty signature database (blind coverage test)** is enabled, and real-time protection stays idle with an empty database.
+
+**Quick scan** covers Desktop, Downloads, and `%TEMP%`. **Scan path** scans the file or folder typed in the target box. On-demand scans only report and remove nothing. Closing the window hides the app to the tray; right-click the tray icon to open it, start a quick scan, or exit.
+
+The **Settings** page has **Start with Windows**, **Real-time protection (Desktop, Downloads, Documents)**, and the empty-database option. Settings live in `HKCU\Software\FeatherAV`; no admin rights are needed. See [Tray app](#tray-app) for what real-time protection does with a match.
+
+### Uninstall
+
+Exit the tray app from the tray icon menu, turn off **Start with Windows**, delete the binaries you copied, and delete `%LOCALAPPDATA%\FeatherAV` (this includes the quarantine vault and logs). Optionally remove `HKCU\Software\FeatherAV`. No Windows service or installer is registered.
+
 ## Design constraints
 
 - User-mode only. No kernel driver is built or planned for this milestone; [`docs/driver-design.md`](docs/driver-design.md) covers the researched but unbuilt design.
