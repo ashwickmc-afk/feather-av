@@ -1,5 +1,10 @@
 //! Scan engine: walks paths, hashes files and consults the signature database.
 //!
+//! When a rule set is attached with [`Scanner::with_rules`], the same streaming
+//! read that computes the SHA-256 also feeds the content analyzer, so the
+//! built-in PE header heuristics and the YARA-style rules run without a second
+//! pass over the file.
+//!
 //! Two invariants drive the design:
 //!
 //! 1. A file that was not examined must never be reported clean. Anything the
@@ -22,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fcore::{Detection, Error, ScanResult, Verdict, SHA256_LEN};
+use fdetect::{Analyzer, Match, RuleSet};
 use fsig::SignatureDb;
 use sha2::{Digest, Sha256};
 
@@ -314,8 +320,29 @@ pub fn hash_file(path: &Path) -> Result<([u8; SHA256_LEN], u64), Error> {
     check_supported_path(path)?;
 
     for _ in 0..2 {
-        if let HashOutcome::Stable { digest, size } = hash_file_once(path)? {
+        if let HashOutcome::Stable { digest, size, .. } = hash_file_once(path, None)? {
             return Ok((digest, size));
+        }
+    }
+
+    Err(Error::unstable(path))
+}
+
+/// Stream a file once, hashing it and optionally running the content analyzer.
+fn analyze_file(
+    path: &Path,
+    rules: Option<&Arc<RuleSet>>,
+) -> Result<([u8; SHA256_LEN], u64, Vec<Match>), Error> {
+    check_supported_path(path)?;
+
+    for _ in 0..2 {
+        if let HashOutcome::Stable {
+            digest,
+            size,
+            matches,
+        } = hash_file_once(path, rules)?
+        {
+            return Ok((digest, size, matches));
         }
     }
 
@@ -351,11 +378,15 @@ pub fn hash_open_file(file: &mut File) -> io::Result<([u8; SHA256_LEN], u64)> {
 }
 
 enum HashOutcome {
-    Stable { digest: [u8; SHA256_LEN], size: u64 },
+    Stable {
+        digest: [u8; SHA256_LEN],
+        size: u64,
+        matches: Vec<Match>,
+    },
     Changed,
 }
 
-fn hash_file_once(path: &Path) -> Result<HashOutcome, Error> {
+fn hash_file_once(path: &Path, rules: Option<&Arc<RuleSet>>) -> Result<HashOutcome, Error> {
     // Inspect before opening so an offline placeholder is never hydrated.
     let pre = std::fs::symlink_metadata(path).map_err(|source| Error::io(path, source))?;
     if is_offline(&pre) {
@@ -390,6 +421,7 @@ fn hash_file_once(path: &Path) -> Result<HashOutcome, Error> {
     }
 
     let mut hasher = Sha256::new();
+    let mut analyzer = rules.map(|rules| Analyzer::new(Arc::clone(rules)));
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut total = 0u64;
 
@@ -400,7 +432,11 @@ fn hash_file_once(path: &Path) -> Result<HashOutcome, Error> {
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        let chunk = &buffer[..read];
+        hasher.update(chunk);
+        if let Some(analyzer) = analyzer.as_mut() {
+            analyzer.update(chunk);
+        }
         total += read as u64;
     }
 
@@ -416,11 +452,17 @@ fn hash_file_once(path: &Path) -> Result<HashOutcome, Error> {
     let unchanged = total == before.len() && after.len() == before.len() && timestamp_matches;
 
     if unchanged {
+        let matches = analyzer
+            .map(|analyzer| analyzer.finish(total))
+            .unwrap_or_default();
         Ok(HashOutcome::Stable {
             digest: hasher.finalize().into(),
             size: total,
+            matches,
         })
     } else {
+        // A changed file discards the analyzer with the read: its partial
+        // content says nothing about the state the file settled in.
         Ok(HashOutcome::Changed)
     }
 }
@@ -445,19 +487,31 @@ fn open_for_hash(path: &Path) -> io::Result<File> {
 /// Holds the signature database and evaluates files against it.
 ///
 /// The database sits behind an [`Arc`], so cloning a scanner for a worker pool
-/// is cheap and does not copy the signature map.
+/// is cheap and does not copy the signature map. An optional [`RuleSet`] enables
+/// content analysis: the built-in PE header heuristics plus the rules.
 #[derive(Debug, Clone)]
 pub struct Scanner {
     db: Arc<SignatureDb>,
+    rules: Option<Arc<RuleSet>>,
 }
 
 impl Scanner {
     pub fn new(db: SignatureDb) -> Self {
-        Self { db: Arc::new(db) }
+        Self {
+            db: Arc::new(db),
+            rules: None,
+        }
     }
 
     pub fn from_shared(db: Arc<SignatureDb>) -> Self {
-        Self { db }
+        Self { db, rules: None }
+    }
+
+    /// Attach a parsed rule set. Enables the built-in PE header heuristics and
+    /// the rules during the same streaming read that computes the SHA-256.
+    pub fn with_rules(mut self, rules: Arc<RuleSet>) -> Self {
+        self.rules = Some(rules);
+        self
     }
 
     pub fn db(&self) -> &SignatureDb {
@@ -465,16 +519,31 @@ impl Scanner {
     }
 
     /// Scan one regular file.
+    ///
+    /// A database match always wins and yields [`Verdict::Malicious`] with
+    /// [`Detection::Hash`], even when a rule also matches. Otherwise the best
+    /// analyzer match is reported as [`Detection::Rule`]: highest severity
+    /// first, and among equal severities the first match in emitted order (PE
+    /// heuristics, then rules in declaration order). PE heuristics and rules
+    /// only run when a rule set was attached via [`Scanner::with_rules`].
     pub fn scan_file(&self, path: &Path) -> Result<ScanResult, Error> {
         check_supported_path(path)?;
-        let (sha256, size) = hash_file(path)?;
+        let (sha256, size, matches) = analyze_file(path, self.rules.as_ref())?;
 
         let (verdict, detection) = match self.db.lookup(&sha256) {
             Some(signature) => {
                 let label = signature.label().unwrap_or(UNLABELLED).to_string();
                 (Verdict::Malicious, Some(Detection::Hash { label }))
             }
-            None => (Verdict::Clean, None),
+            None => match best_match(&matches) {
+                Some(hit) => (
+                    hit.verdict,
+                    Some(Detection::Rule {
+                        name: hit.label.clone(),
+                    }),
+                ),
+                None => (Verdict::Clean, None),
+            },
         };
 
         Ok(ScanResult {
@@ -553,6 +622,30 @@ impl Scanner {
             }
             Err(err) => report.errors.push(err),
         }
+    }
+}
+
+/// Pick the match to report: highest severity wins and ties keep the first
+/// match in emitted order.
+fn best_match(matches: &[Match]) -> Option<&Match> {
+    let mut best: Option<&Match> = None;
+    for hit in matches.iter().filter(|hit| hit.verdict.is_detection()) {
+        let replace = match best {
+            None => true,
+            Some(current) => severity_rank(hit.verdict) > severity_rank(current.verdict),
+        };
+        if replace {
+            best = Some(hit);
+        }
+    }
+    best
+}
+
+fn severity_rank(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::Clean => 0,
+        Verdict::Suspicious => 1,
+        Verdict::Malicious => 2,
     }
 }
 
@@ -1012,6 +1105,171 @@ mod tests {
         assert_eq!(report.skipped[0].reason, SkipReason::InUse);
 
         drop(guard);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn rule_text(name: &str, severity: Option<&str>, pattern: &str) -> String {
+        let meta = match severity {
+            Some(severity) => format!("  meta:\n    severity = \"{severity}\"\n"),
+            None => String::new(),
+        };
+        format!(
+            "rule {name} {{\n{meta}  strings:\n    $a = \"{pattern}\"\n  condition:\n    $a\n}}\n"
+        )
+    }
+
+    fn parse_rules(text: &str) -> Arc<RuleSet> {
+        Arc::new(RuleSet::parse(text).expect("parse test rules"))
+    }
+
+    /// Smallest PE32 image with a zero section table: only `pe_no_sections`.
+    fn minimal_pe() -> Vec<u8> {
+        let mut pe = vec![0u8; 0x58 + 224];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x44 + 16..0x44 + 18].copy_from_slice(&224u16.to_le_bytes());
+        pe[0x58..0x5A].copy_from_slice(&0x10bu16.to_le_bytes());
+        pe
+    }
+
+    #[test]
+    fn rule_match_is_reported_when_the_database_has_no_entry() {
+        let dir = scratch_dir("rule-match");
+        let path = write_file(&dir, "sample.bin", b"abc");
+        let rules = parse_rules(&rule_text("Test_Marker", Some("malicious"), "abc"));
+
+        let result = Scanner::new(SignatureDb::new())
+            .with_rules(rules)
+            .scan_file(&path)
+            .unwrap();
+        assert_eq!(result.verdict, Verdict::Malicious);
+        assert_eq!(
+            result.detection,
+            Some(Detection::Rule {
+                name: "Test_Marker".into()
+            })
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hash_match_wins_over_a_matching_malicious_rule() {
+        let dir = scratch_dir("hash-wins");
+        let path = write_file(&dir, "sample.bin", b"abc");
+        let mut db = SignatureDb::new();
+        db.insert(from_hex(ABC).unwrap(), Some("hash-label".into()));
+        let rules = parse_rules(&rule_text("Test_Marker", Some("malicious"), "abc"));
+
+        let result = Scanner::new(db).with_rules(rules).scan_file(&path).unwrap();
+        assert_eq!(result.verdict, Verdict::Malicious);
+        assert_eq!(
+            result.detection,
+            Some(Detection::Hash {
+                label: "hash-label".into()
+            })
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn malicious_rule_beats_an_earlier_suspicious_rule() {
+        let dir = scratch_dir("severity-order");
+        let path = write_file(&dir, "sample.bin", b"abc");
+        let text = format!(
+            "{}{}",
+            rule_text("Earlier_Suspicious", None, "abc"),
+            rule_text("Later_Malicious", Some("malicious"), "abc")
+        );
+
+        let result = Scanner::new(SignatureDb::new())
+            .with_rules(parse_rules(&text))
+            .scan_file(&path)
+            .unwrap();
+        assert_eq!(result.verdict, Verdict::Malicious);
+        assert_eq!(
+            result.detection,
+            Some(Detection::Rule {
+                name: "Later_Malicious".into()
+            })
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn equal_severity_tie_keeps_the_first_declared_rule() {
+        let dir = scratch_dir("tie-order");
+        let path = write_file(&dir, "sample.bin", b"abc");
+        let text = format!(
+            "{}{}",
+            rule_text("First_Suspicious", Some("suspicious"), "abc"),
+            rule_text("Second_Suspicious", None, "abc")
+        );
+
+        let result = Scanner::new(SignatureDb::new())
+            .with_rules(parse_rules(&text))
+            .scan_file(&path)
+            .unwrap();
+        assert_eq!(result.verdict, Verdict::Suspicious);
+        assert_eq!(
+            result.detection,
+            Some(Detection::Rule {
+                name: "First_Suspicious".into()
+            })
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pe_heuristic_runs_with_an_empty_rule_set() {
+        let dir = scratch_dir("pe-empty-rules");
+        let path = write_file(&dir, "tiny.exe", &minimal_pe());
+        let mut db = SignatureDb::new();
+        db.insert([0x11; SHA256_LEN], Some("unrelated".into()));
+
+        let without_rules = Scanner::new(db.clone()).scan_file(&path).unwrap();
+        assert_eq!(without_rules.verdict, Verdict::Clean);
+        assert!(without_rules.detection.is_none());
+
+        let with_rules = Scanner::new(db)
+            .with_rules(Arc::new(RuleSet::new()))
+            .scan_file(&path)
+            .unwrap();
+        assert_eq!(with_rules.verdict, Verdict::Suspicious);
+        assert_eq!(
+            with_rules.detection,
+            Some(Detection::Rule {
+                name: "pe_no_sections".into()
+            })
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rules_apply_to_every_file_in_a_directory_scan() {
+        let dir = scratch_dir("rules-dir");
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        write_file(&root, "one.bin", b"abc");
+        write_file(&root, "two.bin", b"xx abc yy");
+        write_file(&root, "clean.bin", b"nothing to see");
+
+        let scanner = Scanner::new(SignatureDb::new()).with_rules(parse_rules(&rule_text(
+            "Test_Marker",
+            Some("malicious"),
+            "abc",
+        )));
+        let report = scanner.scan_path(&root);
+
+        assert_eq!(report.files_scanned(), 3);
+        assert_eq!(report.detections(), 2);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -3,13 +3,19 @@
 //! The worker runs on its own thread and returns one [`Outcome`]. The UI never
 //! blocks on a scan, and the engine's fail-closed rules are preserved: a
 //! missing or empty database refuses the scan unless the operator explicitly
-//! allowed a blind shadow scan.
+//! allowed a blind shadow scan or detection rules were loaded from the data
+//! folder's `rules` directory. When that directory exists, its rules and the
+//! built-in PE header heuristics run during every scan.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fdetect::RuleSet;
 use fengine::{ScanReport, Scanner, WalkOptions};
 use fsig::SignatureDb;
+
+use crate::settings;
 
 /// Lines kept in the window. The full report always goes to `last-scan.txt`.
 pub const MAX_UI_LINES: usize = 400;
@@ -38,6 +44,7 @@ pub struct Summary {
     pub skipped: usize,
     pub truncated: usize,
     pub signatures: usize,
+    pub rules: Option<usize>,
     pub duration: Duration,
 }
 
@@ -53,12 +60,34 @@ pub enum Outcome {
 
 pub fn run(job: Job) -> Outcome {
     let started = Instant::now();
+    let rules_path = settings::rules_dir(&job.data_dir);
+    let rules_present = rules_path.exists();
+
+    // A broken rule file is always an error, like a broken database: silently
+    // scanning without the rules would hide detections the operator expects.
+    let rules = if rules_present {
+        match RuleSet::load_from_path(&rules_path) {
+            Ok(rules) => Some(rules),
+            Err(err) => {
+                return Outcome::Failed(format!(
+                    "Cannot load detection rules at {}.\n\n{err}\n\n\
+                     Fix or remove the rules folder to scan without rules.",
+                    rules_path.display()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let rule_count = rules.as_ref().map_or(0, |set| set.len());
+    let rules_summary = rules.as_ref().map(|set| set.len());
 
     // A missing database is only an error unless the operator explicitly opted
-    // into a blind scan, in which case the CLI starts from an empty database
-    // too. A database that exists but cannot be parsed is always an error: a
-    // prefix of the ruleset must never be treated as the whole ruleset.
-    let db = if job.allow_empty && !job.db_path.exists() {
+    // into a blind scan or rules were loaded, in which case the scan still has
+    // a detector. A database that exists but cannot be parsed is always an
+    // error: a prefix of the ruleset must never be treated as the whole
+    // ruleset.
+    let db = if !job.db_path.exists() && (job.allow_empty || rule_count > 0) {
         SignatureDb::new()
     } else {
         match SignatureDb::load_from_path(&job.db_path) {
@@ -75,7 +104,7 @@ pub fn run(job: Job) -> Outcome {
         }
     };
 
-    if db.is_empty() && !job.allow_empty {
+    if db.is_empty() && !job.allow_empty && rule_count == 0 {
         return Outcome::Failed(format!(
             "The signature database at {} is empty.\n\n\
              Add SHA-256 hashes (one per line, optional label), or enable \
@@ -86,9 +115,13 @@ pub fn run(job: Job) -> Outcome {
     }
 
     let signatures = db.len();
-    let scanner = Scanner::new(db);
+    let mut scanner = Scanner::new(db);
+    if let Some(rules) = rules {
+        scanner = scanner.with_rules(Arc::new(rules));
+    }
     let mut summary = Summary {
         signatures,
+        rules: rules_summary,
         ..Summary::default()
     };
     let mut lines = Vec::new();
@@ -103,8 +136,26 @@ pub fn run(job: Job) -> Outcome {
         job.db_path.display(),
         signatures
     ));
+    if rules_present {
+        lines.push(format!(
+            "Rules: {} ({} rule(s))",
+            rules_path.display(),
+            rule_count
+        ));
+    } else {
+        lines.push("Rules: none".to_string());
+    }
     if signatures == 0 {
-        lines.push("WARNING: the database is empty; this scan cannot detect malware.".to_string());
+        if rules_summary.is_some() {
+            lines.push(
+                "WARNING: the database is empty; only rule and PE checks can detect malware."
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "WARNING: the database is empty; this scan cannot detect malware.".to_string(),
+            );
+        }
     }
     lines.push(String::new());
 
@@ -285,7 +336,7 @@ fn quick_targets_from(home: Option<&Path>, temp: Option<&Path>) -> Vec<Target> {
 pub fn summary_line(summary: &Summary) -> String {
     let duration = format_duration(summary.duration);
 
-    if summary.signatures == 0 {
+    if summary.signatures == 0 && summary.rules.is_none() {
         // A blind scan has no signatures to match, so "no threats found" would
         // be a claim the scan cannot make. Say what actually happened.
         return format!(
@@ -689,5 +740,199 @@ mod tests {
 
         assert_eq!(lines.len(), MAX_UI_LINES + 1);
         assert!(lines.iter().any(|line| line.contains("last-scan.txt")));
+    }
+
+    const MARKER_RULE: &str = "rule Gui_Marker {\n  meta:\n    severity = \"malicious\"\n  strings:\n    $a = \"abc\"\n  condition:\n    $a\n}\n";
+
+    /// Smallest PE32 image with a zero section table: only `pe_no_sections`.
+    fn minimal_pe() -> Vec<u8> {
+        let mut pe = vec![0u8; 0x58 + 224];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x44 + 16..0x44 + 18].copy_from_slice(&224u16.to_le_bytes());
+        pe[0x58..0x5A].copy_from_slice(&0x10bu16.to_le_bytes());
+        pe
+    }
+
+    fn single_target_job(root: PathBuf, db_path: PathBuf, data_dir: PathBuf) -> Job {
+        Job {
+            targets: vec![Target {
+                label: "test".to_string(),
+                path: root,
+                max_depth: 2,
+            }],
+            db_path,
+            allow_empty: false,
+            data_dir,
+        }
+    }
+
+    #[test]
+    fn rules_detect_with_an_empty_database_without_the_blind_checkbox() {
+        let base = scratch("rules-detect");
+        let root = base.join("root");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sample.bin"), b"xx abc yy").unwrap();
+        let db = base.join("hashes.txt");
+        std::fs::write(&db, b"# no signatures\n").unwrap();
+        let rules_dir = settings::rules_dir(&data_dir);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("marker.yar"), MARKER_RULE).unwrap();
+
+        match run(single_target_job(root, db, data_dir)) {
+            Outcome::Finished {
+                lines,
+                summary,
+                log_path,
+            } => {
+                assert_eq!(summary.detections, 1);
+                assert_eq!(summary.files, 1);
+                assert_eq!(summary.signatures, 0);
+                assert_eq!(summary.rules, Some(1));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("DETECTED") && line.contains("Gui_Marker")),
+                    "lines: {lines:?}"
+                );
+                assert!(lines
+                    .iter()
+                    .any(|line| line.contains("only rule and PE checks")));
+                let log = std::fs::read_to_string(log_path.expect("log file")).expect("read log");
+                assert!(log.contains("Gui_Marker"), "log: {log}");
+            }
+            Outcome::Failed(message) => panic!("rule scan failed: {message}"),
+        }
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn rules_allow_a_missing_database_without_the_blind_checkbox() {
+        let base = scratch("rules-missing-db");
+        let root = base.join("root");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sample.bin"), b"xx abc yy").unwrap();
+        let rules_dir = settings::rules_dir(&data_dir);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("marker.yar"), MARKER_RULE).unwrap();
+
+        match run(single_target_job(
+            root,
+            base.join("no-such-hashes.txt"),
+            data_dir,
+        )) {
+            Outcome::Finished { summary, .. } => {
+                assert_eq!(summary.detections, 1);
+                assert_eq!(summary.signatures, 0);
+                assert_eq!(summary.rules, Some(1));
+            }
+            Outcome::Failed(message) => panic!("rule scan failed: {message}"),
+        }
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_malformed_rule_file_fails_the_scan() {
+        let base = scratch("bad-rules");
+        let root = base.join("root");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sample.bin"), b"abc").unwrap();
+        let db = base.join("hashes.txt");
+        std::fs::write(&db, format!("{ABC} test-sample\n")).unwrap();
+        let rules_dir = settings::rules_dir(&data_dir);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("broken.yar"), "rule Broken {\n").unwrap();
+
+        match run(single_target_job(root, db, data_dir)) {
+            Outcome::Failed(message) => {
+                assert!(
+                    message.contains("Cannot load detection rules"),
+                    "unexpected message: {message}"
+                );
+                assert!(message.contains("broken.yar"), "message: {message}");
+            }
+            Outcome::Finished { .. } => panic!("malformed rules must fail the scan"),
+        }
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn an_empty_rules_directory_enables_pe_heuristics_only() {
+        let base = scratch("pe-rules");
+        let root = base.join("root");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tiny.exe"), minimal_pe()).unwrap();
+        let db = base.join("hashes.txt");
+        std::fs::write(&db, format!("{ABC} test-sample\n")).unwrap();
+
+        let rules_dir = settings::rules_dir(&data_dir);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        match run(single_target_job(
+            root.clone(),
+            db.clone(),
+            data_dir.clone(),
+        )) {
+            Outcome::Finished { lines, summary, .. } => {
+                assert_eq!(summary.detections, 1);
+                assert_eq!(summary.signatures, 1);
+                assert_eq!(summary.rules, Some(0));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("DETECTED") && line.contains("pe_no_sections")),
+                    "lines: {lines:?}"
+                );
+            }
+            Outcome::Failed(message) => panic!("PE scan failed: {message}"),
+        }
+
+        // Without the rules directory the same file is not a detection.
+        std::fs::remove_dir_all(&rules_dir).unwrap();
+        match run(single_target_job(root, db, data_dir)) {
+            Outcome::Finished { summary, .. } => {
+                assert_eq!(summary.detections, 0);
+                assert_eq!(summary.rules, None);
+            }
+            Outcome::Failed(message) => panic!("hash-only scan failed: {message}"),
+        }
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn summary_line_treats_loaded_rules_as_a_real_scan() {
+        let clean = Summary {
+            files: 10,
+            bytes: 1024,
+            signatures: 0,
+            rules: Some(1),
+            duration: Duration::from_millis(500),
+            ..Summary::default()
+        };
+        let line = summary_line(&clean);
+        assert!(!line.contains("Blind scan"), "got: {line}");
+        assert!(line.contains("no threats found"), "got: {line}");
+
+        let empty_rules = Summary {
+            rules: Some(0),
+            ..clean
+        };
+        let line = summary_line(&empty_rules);
+        assert!(!line.contains("Blind scan"), "got: {line}");
+
+        let blind = Summary {
+            rules: None,
+            ..empty_rules
+        };
+        let line = summary_line(&blind);
+        assert!(line.contains("Blind scan"), "got: {line}");
     }
 }

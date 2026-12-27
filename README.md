@@ -6,7 +6,7 @@ It is early, user-mode software and cannot block a file before it runs. Keep Def
 
 ## Status
 
-Phase 1: signature scanner, CLI, and a tray app with user-mode real-time quarantine. Replacing Defender requires signed real-time components; see [`docs/defender-replacement.md`](docs/defender-replacement.md).
+Phase 1: signature scanner, CLI, and a tray app with user-mode real-time quarantine. A YARA-style rule subset and PE header heuristics run alongside the signature database when rules are enabled; archive recursion is not built yet. Replacing Defender requires signed real-time components; see [`docs/defender-replacement.md`](docs/defender-replacement.md).
 
 Feather AV is pre-1.0; flags, paths, and on-disk formats may still change.
 
@@ -41,7 +41,7 @@ Keep Microsoft Defender enabled. Feather AV runs in shadow mode and is not a Def
 .\target\release\feather.exe scan <path> --db rules\hashes.txt
 ```
 
-The repository ships `rules\hashes.txt` empty, so add SHA-256 entries to it or to your own file first (one digest per line, optional label after whitespace, lines starting with `#` ignored). Exit codes are `0` clean, `1` detections, `2` failed or incomplete. `--allow-empty-db` permits a blind coverage test only. See [CLI](#cli) for the full flag table and [Signature database](#signature-database) for the file format.
+The repository ships `rules\hashes.txt` empty, so add SHA-256 entries to it or to your own file first (one digest per line, optional label after whitespace, lines starting with `#` ignored). Exit codes are `0` clean, `1` detections, `2` failed or incomplete. Pass `--rules <path>` to add the built-in PE header heuristics and YARA-style rules; `rules\example.yar` is a harmless demo rule. `--allow-empty-db` permits a blind coverage test only. See [CLI](#cli) for the full flag table, [Signature database](#signature-database) for the hash file format, and [Detection rules](#detection-rules) for rules and PE checks.
 
 ### Tray app quick start
 
@@ -49,7 +49,7 @@ The repository ships `rules\hashes.txt` empty, so add SHA-256 entries to it or t
 .\target\release\feather-app.exe
 ```
 
-First launch creates `%LOCALAPPDATA%\FeatherAV`. The signature database is `%LOCALAPPDATA%\FeatherAV\hashes.txt`; copy `rules\hashes.txt` there and add hashes. A missing or empty database refuses scans until it has entries, unless **Allow scans with an empty signature database (blind coverage test)** is enabled, and real-time protection stays idle with an empty database.
+First launch creates `%LOCALAPPDATA%\FeatherAV`. The signature database is `%LOCALAPPDATA%\FeatherAV\hashes.txt`; copy `rules\hashes.txt` there and add hashes. To add YARA-style rules and PE header heuristics, create `%LOCALAPPDATA%\FeatherAV\rules` and put `.yar` or `.yara` files in it. A missing or empty database refuses scans until it has entries, unless rules are loaded or **Allow scans with an empty signature database (blind coverage test)** is enabled; real-time protection stays idle until `hashes.txt` has entries or at least one rule is loaded.
 
 **Quick scan** covers Desktop, Downloads, and `%TEMP%`. **Scan path** scans the file or folder typed in the target box. On-demand scans only report and remove nothing. Closing the window hides the app to the tray; right-click the tray icon to open it, start a quick scan, or exit.
 
@@ -98,37 +98,39 @@ If a future dependency reintroduces `windows-sys >= 0.59`, the options are insta
 ```powershell
 cargo run -p fcli -- version
 cargo run -p fcli -- scan C:\Windows\Temp --db rules\hashes.txt
+cargo run -p fcli -- scan C:\Windows\Temp --db rules\hashes.txt --rules rules\example.yar
 cargo run -p fcli -- scan C:\Windows\Temp --db rules\hashes.txt --json
 ```
 
 | Flag | Meaning |
 |---|---|
-| `--db <FILE>` | Signature database. Required unless `--allow-empty-db`. |
+| `--db <FILE>` | Signature database. Required unless `--rules` loads rules or `--allow-empty-db` is passed. |
+| `--rules <PATH>` | Rule file or directory of `.yar`/`.yara` files. Also enables the built-in PE header heuristics, even when the file or directory contains no rules. |
 | `--json` | Emit newline-delimited JSON: one `result`, `skipped`, `truncated`, or `error` record per line, then a `summary`. |
 | `--quiet` | Print detections only. |
 | `--max-depth <N>` | Directory levels below the root to descend (default 64). |
-| `--allow-empty-db` | Proceed with no signatures. Without it, an empty or missing database is refused. |
+| `--allow-empty-db` | Proceed with no signatures and no rules. Without it, an empty or missing database is refused unless rules are loaded. |
 
 Exit codes: `0` clean, `1` detections found, `2` the scan could not run or was incomplete with no detections. A detection outranks everything, so a scan that finds malware and also hits an unreadable file exits `1`. Incomplete covers any read error, any file the scanner skipped, any subtree beyond `--max-depth`, and any record that could not be serialised. A file that was not examined is never reported as clean.
 
 ## Tray app
 
-`feather-app.exe` is a zero-dependency Win32 tray app around the same scanner. It links directly against the system DLLs and adds no crates.
+`feather-app.exe` is a zero-dependency Win32 tray app around the same scanner. It links directly against the system DLLs and adds no external crates.
 
 ```powershell
 cargo build --release -p fgui
 .\target\release\feather-app.exe
 ```
 
-Data lives in `%LOCALAPPDATA%\FeatherAV` and is created on first launch. **Open data folder** opens it. The signature database is `hashes.txt` there, one SHA-256 hash per line in the same format as `rules\hashes.txt`.
+Data lives in `%LOCALAPPDATA%\FeatherAV` and is created on first launch. **Open data folder** opens it. The signature database is `hashes.txt` there, one SHA-256 hash per line in the same format as `rules\hashes.txt`. Detection rules live in `%LOCALAPPDATA%\FeatherAV\rules`, a directory of `.yar`/`.yara` files in the same format as `rules\example.yar`; when that directory exists, scans and real-time protection also run the PE header heuristics and the rules in it.
 
 **Quick scan** covers Desktop, Downloads, and `%TEMP%`. **Scan path** scans the file or folder typed in the target box. Results, including skipped and truncated entries, appear in the window and in full in `%LOCALAPPDATA%\FeatherAV\last-scan.txt`. Scans are report-only: nothing is removed or quarantined, and a tray balloon appears when a scan finds something.
 
-A missing, malformed, or empty database refuses to scan. The **Allow scans with an empty signature database** checkbox (persisted as `AllowEmptyDb` in `HKCU\Software\FeatherAV`) permits a coverage test with a missing or empty database; the log and status then say the scan cannot detect malware. A malformed database is still rejected.
+A missing, malformed, or empty database refuses to scan unless rules are loaded from the `rules` directory. The **Allow scans with an empty signature database** checkbox (persisted as `AllowEmptyDb` in `HKCU\Software\FeatherAV`) permits a coverage test with a missing or empty database; the log and status then say the scan cannot detect malware. A malformed database is still rejected, and a malformed rule file in the `rules` directory fails the scan instead of being skipped.
 
-Real-time protection is on by default and toggled by **Real-time protection** on **Settings**, persisted as `LiveEnabled` in `HKCU\Software\FeatherAV`. A background thread watches whichever of Desktop, Downloads, and Documents exist under `%USERPROFILE%`. New or changed files up to 256 MiB are hashed after a 600 ms debounce and checked against `hashes.txt`, which is reloaded for each batch.
+Real-time protection is on by default and toggled by **Real-time protection** on **Settings**, persisted as `LiveEnabled` in `HKCU\Software\FeatherAV`. A background thread watches whichever of Desktop, Downloads, and Documents exist under `%USERPROFILE%`. New or changed files up to 256 MiB are hashed after a 600 ms debounce and checked against `hashes.txt` and the optional `rules` directory, both reloaded for each batch. It stays idle until `hashes.txt` has entries or at least one rule is loaded.
 
-A signature match is moved into `%LOCALAPPDATA%\FeatherAV\quarantine` as `<name>.<digest12>-<stamp>[-<n>].quarantine`, with a matching `<name>.<digest12>-<stamp>[-<n>].quarantine.txt` sidecar recording the original path, SHA-256, label, and quarantine time. Nothing is deleted: across volumes the copy is verified against the SHA-256 before the original is removed. A file that is locked or cannot be moved raises an alert and stays in place.
+A signature, rule, or PE heuristic match is moved into `%LOCALAPPDATA%\FeatherAV\quarantine` as `<name>.<digest12>-<stamp>[-<n>].quarantine`, with a matching `<name>.<digest12>-<stamp>[-<n>].quarantine.txt` sidecar recording the original path, SHA-256, label, and quarantine time. Nothing is deleted: across volumes the copy is verified against the SHA-256 before the original is removed. A file that is locked or cannot be moved raises an alert and stays in place.
 
 `%LOCALAPPDATA%\FeatherAV\live-log.txt` gets one timestamped line per match:
 
@@ -177,11 +179,49 @@ One SHA-256 digest per line, 64 hex characters (lowercase or uppercase), with an
 275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f  eicar-test
 ```
 
-Parsing is atomic: a malformed line rejects the whole database instead of loading a prefix, and the load count is printed to stderr. A UTF-8 BOM is tolerated, so a file saved by Notepad still loads. A scan with no usable database is refused (`2`) instead of reporting every file clean, because "no signatures loaded" and "nothing found" look identical at the exit-code boundary. `--allow-empty-db` opts out explicitly and says so on stderr. The repository ships `rules\hashes.txt` empty, so a fresh checkout refuses to scan until it has entries or `--allow-empty-db` is passed.
+Parsing is atomic: a malformed line rejects the whole database instead of loading a prefix, and the load count is printed to stderr. A UTF-8 BOM is tolerated, so a file saved by Notepad still loads. A scan with no usable database and no rules loaded is refused (`2`) instead of reporting every file clean, because "no signatures loaded" and "nothing found" look identical at the exit-code boundary. `--allow-empty-db` opts out explicitly and says so on stderr. Loading rules with `--rules` (or having rules in `%LOCALAPPDATA%\FeatherAV\rules` for the tray app) also lifts the refusal. The repository ships `rules\hashes.txt` empty, so a fresh checkout refuses to scan until it has entries, rules are passed, or `--allow-empty-db` is passed.
 
 Files that were not examined are reported separately and never counted as clean: junctions and symlinks are `reparse_point`, cloud placeholders are `offline`, special files such as devices or pipes are `opaque`, files locked against reading are `in_use`, and files that vanished mid-scan are `vanished`. Directories skipped by `--max-depth` are counted as truncated.
 
 Text mode prints one `SKIPPED  <path>  <reason>` line per skipped entry and up to 16 `TRUNCATED  <path>` examples (the summary carries the true total). `--json` emits `{"type":"skipped"}` and `{"type":"truncated"}` records. `--quiet` prints a single stderr note instead. Read errors are errors, not clean verdicts.
+
+## Detection rules
+
+`fdetect` is a safe-Rust rule engine and PE header analyzer that runs in the same streaming read as the SHA-256 hash, so memory stays bounded regardless of file size. Rules are opt-in:
+
+- CLI: pass `--rules <path>`, where `<path>` is one `.yar`/`.yara` file or a directory of them (non-recursive, sorted by filename). Passing `--rules` always enables the built-in PE header heuristics, even when the file or directory contains no rules. A malformed rule file exits `2` before scanning.
+- Tray app: create `%LOCALAPPDATA%\FeatherAV\rules` and put `.yar`/`.yara` files in it. When that directory exists, on-demand scans and real-time protection load the rules (and enable the PE heuristics) for every scan or watcher batch. A missing directory means no rules and no PE heuristics.
+
+`rules\example.yar` is a harmless demo rule that matches the literal text `FEATHER-DEMO-SAMPLE`.
+
+### Rule format
+
+The engine understands a small YARA-style subset. Parsing is atomic: one malformed file or duplicate rule name rejects the whole set and the error names the file. Rule files are UTF-8 (an optional BOM is accepted) and may contain `//` and `/* */` comments.
+
+```text
+rule Example_Marker {
+  meta:
+    severity = "malicious"
+  strings:
+    $a = "sample text" ascii nocase
+    $b = { 4D 5A ?? 00 }
+  condition:
+    $a or ($b and filesize < 1048576)
+}
+```
+
+- `meta:` is optional. Only `severity` is interpreted: `"malicious"` gives a malicious verdict, while `"suspicious"` or an absent severity gives a suspicious verdict. Any other severity string is rejected.
+- `strings:` is optional. Text patterns accept `ascii`, `wide`, `nocase`, and `fullword`; hex patterns accept `??`, `A?`, and `?F` nibble wildcards. There are no regular expressions, jumps, alternations, or YARA modules.
+- `condition:` is required. It supports `or`, `and`, `not`, parentheses, `true`, `false`, `$id`, `any of them`, `all of them`, `<N> of them` (at least `N` patterns), and `filesize <op> <integer>` with `==`, `!=`, `<`, `<=`, `>`, and `>=`.
+- Limits: rule files up to 1 MiB, at most 4096 rules, 128 patterns per rule, 512 decoded pattern bytes per pattern, and 128 levels of condition nesting.
+
+### PE header heuristics
+
+When rules are enabled, every file that starts with `MZ` and has a valid `PE\0\0` header at a sane `e_lfanew` offset is checked for these conditions, even with an empty rule set: `pe_invalid_headers`, `pe_headers_out_of_range`, `pe_no_sections`, `pe_too_many_sections`, `pe_packer_section`, `pe_wx_section`, `pe_invalid_section_name`, `pe_section_out_of_bounds`, `pe_overlapping_sections`, `pe_entry_outside_sections`, `pe_entry_outside_code`, and `pe_entry_in_unbacked_section`. They are header heuristics only and always emit a suspicious verdict, never malicious.
+
+### Verdict precedence
+
+A signature database match always wins and is reported as a hash detection. Otherwise PE heuristic and rule matches are detections: the highest severity wins (`malicious` over `suspicious`), and ties keep the first match in output order, which is the fixed PE heuristic order listed above followed by rule declaration order. Rule detections print the same `DETECTED` line and exit `1` as hash matches; in JSON they have `"kind":"rule"` and `"name":"<label>"`.
 
 ## Docs
 
@@ -195,7 +235,10 @@ Text mode prints one `SKIPPED  <path>  <reason>` line per skipped entry and up t
 ## Known limitations
 
 - Real-time protection is post-write. The watcher reacts after a file is written, so the file can be written and even executed before it is quarantined. It cannot block writes or execution; that needs a signed kernel minifilter, researched in [`docs/driver-design.md`](docs/driver-design.md) but not built.
-- Data and vault are user-writable. `hashes.txt` and the quarantine vault are ordinary files under `%LOCALAPPDATA%\FeatherAV`. Any process running as the user can change the database or read, alter, or delete vault entries. There is no privileged service, access control, or tamper protection yet.
+- Data and vault are user-writable. `hashes.txt`, the `rules` directory, and the quarantine vault are ordinary files under `%LOCALAPPDATA%\FeatherAV`. Any process running as the user can change the database or rules, or read, alter, or delete vault entries. There is no privileged service, access control, or tamper protection yet.
+- Archives are not unpacked. Archive files are scanned as raw bytes, so a file stored inside a ZIP or other container is not examined by its contents and no archive is recursed into yet.
+- Rules are a subset of YARA. The engine supports only the syntax above (no regular expressions, modules, or math), and a suspicious rule or PE heuristic match triggers the same quarantine in real-time protection as a hash match. Tune rules in `%LOCALAPPDATA%\FeatherAV\rules` carefully before leaving real-time protection on.
+- PE checks inspect headers only. They parse the first 2 MiB of the file to validate the DOS, COFF, optional, and section headers plus entry point placement. They do not disassemble code, compute entropy, or detect runtime behavior.
 - Quarantine is not encrypted. Files are moved, not encrypted, and remain launchable if run from the vault.
 - Locked files fail to quarantine. A match held open without delete sharing (or otherwise immovable) raises an alert and stays in its original place. A failed file is only re-examined when the watcher sees another change to it.
 - On-demand scans are report-only. They never quarantine or delete, even on a signature match; only the real-time watcher moves matches into the vault.
@@ -209,7 +252,7 @@ Text mode prints one `SKIPPED  <path>  <reason>` line per skipped entry and up t
 | Phase | Scope |
 |---|---|
 | 1 | Signature scan, CLI, JSON output |
-| 2 | YARA rules, PE heuristics, archive recursion |
+| 2 | YARA-style rules and PE heuristics done; archive recursion pending |
 | 3 | Encrypted quarantine vault (the tray app has an unencrypted move-to-vault quarantine) |
 | 4 | Signed signature updates |
 | 5 | Service, verdict cache, kernel file blocking (user-mode folder watcher done) |

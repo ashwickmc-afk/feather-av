@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/fcore",
     "crates/fsig",
+    "crates/fdetect",
     "crates/fengine",
     "apps/fcli",
     "apps/fgui",

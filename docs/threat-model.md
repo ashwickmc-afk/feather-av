@@ -75,7 +75,9 @@ The scanner runs at high privilege over attacker-influenced input:
 
 - **Zip bombs**: cap decompression ratio, total extracted bytes, entry count and
   recursion depth. Refuse nested archives past the depth limit.
-- **Huge files**: hash streaming, never load a whole file into memory.
+- **Huge files**: hash streaming, never load a whole file into memory. Content
+  analysis buffers only a bounded PE prefix and the longest-pattern
+  look-behind.
 - **Deep trees**: cap walk depth; do not follow reparse points.
 - **Named pipes / device paths**: only scan regular files; skip `\\.\` paths.
 - **CPU starvation**: bounded worker pool, background I/O priority, and a
@@ -86,6 +88,9 @@ The scanner runs at high privilege over attacker-influenced input:
 File parsing is the highest-risk code in the product.
 
 - `fparse` uses `goblin` and `#![forbid(unsafe_code)]`.
+- `fdetect` is safe Rust (`#![forbid(unsafe_code)]`), caps rule files at 1 MiB,
+  and analyzes file content as a bounded stream. Malformed rule sets are
+  rejected atomically, never partially applied.
 - Every parser entry point is fuzzed. A parser panic must be a clean error, not
   a crash of the service.
 - Archive extraction happens in a scratch directory with quotas, not in memory

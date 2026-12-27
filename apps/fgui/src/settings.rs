@@ -42,6 +42,12 @@ pub fn live_log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("live-log.txt")
 }
 
+/// Directory for YARA-style detection rules. Scans and real-time protection
+/// enable the rules and PE heuristics when this directory exists.
+pub fn rules_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("rules")
+}
+
 pub fn allow_empty() -> bool {
     read_dword(APP_KEY, ALLOW_EMPTY_VALUE).unwrap_or(0) != 0
 }
@@ -306,6 +312,7 @@ mod tests {
         let dir = Path::new(r"C:\Users\test\AppData\Local\FeatherAV");
         assert_eq!(db_path(dir), dir.join("hashes.txt"));
         assert_eq!(live_log_path(dir), dir.join("live-log.txt"));
+        assert_eq!(rules_dir(dir), dir.join("rules"));
     }
 
     #[test]

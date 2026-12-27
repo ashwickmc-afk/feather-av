@@ -16,6 +16,7 @@ path = "src/bin/feather-wsc.rs"
 
 [dependencies]
 fcore = { path = "../../crates/fcore" }
+fdetect = { path = "../../crates/fdetect" }
 fsig = { path = "../../crates/fsig" }
 fengine = { path = "../../crates/fengine" }
 
