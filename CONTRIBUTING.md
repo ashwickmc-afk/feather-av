@@ -28,7 +28,7 @@ cargo build --release --locked -p fgui
 
 `cargo tree -i windows-sys` must list no packages. When `windows-sys` is absent, cargo prints `package ID specification 'windows-sys' did not match any packages` and exits `101`; that error is the passing result. This is a local guard, not a CI step.
 
-To try the binaries locally: `cargo run -p fcli -- version`, `cargo run -p fcli -- scan <path> --db rules\hashes.txt`, or `.\target\release\feather-app.exe` after building `fgui`.
+To build and try the binaries locally, see the "Install and use" section of [`README.md`](README.md#install-and-use).
 
 ## Workspace layout
 
