@@ -75,9 +75,10 @@ by malware.
 
 ## What is realistic next for this repository
 
-1. **Stay in shadow mode** while the user-mode engine grows: YARA rules, PE
-   heuristics, archive recursion (Phase 2), encrypted quarantine vault
-   (Phase 3), signed signature updates (Phase 4).
+1. **Stay in shadow mode** while the user-mode engine grows: YARA-style rules
+   and PE header heuristics are built; next are archive recursion (Phase 2),
+   an encrypted quarantine vault (Phase 3), and signed signature updates
+   (Phase 4).
 2. **User-mode watcher and service** (Phase 5): the tray app now has a
    per-user watcher that quarantines matches after they change. Next is a
    Windows service that reacts to volume mount and file-change notifications,
@@ -99,15 +100,20 @@ by malware.
   file/folder. These are report-only: nothing is quarantined, removed, or
   modified.
 - Refuses to scan with a missing, malformed, or empty signature database unless
-  the operator explicitly allows it; in that case the log and status say the
-  scan cannot detect malware.
+  rules are loaded from the `rules` directory or the operator explicitly allows
+  it; in that case the log and status say the scan cannot detect malware.
+- Runs optional YARA-subset rules and PE header heuristics from
+  `%LOCALAPPDATA%\FeatherAV\rules` when that directory exists, during the same
+  streaming read as the hash. A malformed rule file fails the scan, and a
+  missing directory means no rules and no PE heuristics.
 - Writes a full on-demand log to `%LOCALAPPDATA%\FeatherAV\last-scan.txt`;
   detections produce a tray balloon.
 - Runs user-mode real-time protection (on by default): watches the existing
   folders among Desktop, Downloads, and Documents under `%USERPROFILE%`, hashes
   new or changed files up to 256 MiB after a 600 ms debounce, and checks them
-  against `hashes.txt`, reloaded for each batch. Signature matches are moved
-  into `%LOCALAPPDATA%\FeatherAV\quarantine` with a `.quarantine.txt` sidecar
+  against `hashes.txt` and the optional `rules` directory, both reloaded for
+  each batch. Signature, rule, and PE heuristic matches are moved into
+  `%LOCALAPPDATA%\FeatherAV\quarantine` with a `.quarantine.txt` sidecar
   naming the original path, SHA-256, label, and time. Never deletes; across
   volumes the copy is verified by SHA-256 before the original is removed.
   Locked files fail with an alert and stay where they are.
@@ -119,9 +125,10 @@ by malware.
 - Runs single-instance; closing the window keeps it in the tray so a scan in
   progress is not interrupted.
 - Limits: post-write only (no blocking of writes or execution), user-writable
-  database and unencrypted vault, no self-protection, no WSC/AMSI/Defender
-  changes in the tray app (the separate, opt-in `feather-wsc` test helper is
-  documented in the README and is for disposable VMs only).
+  database and rules, no archive recursion, unencrypted vault, no
+  self-protection, no WSC/AMSI/Defender changes in the tray app (the separate,
+  opt-in `feather-wsc` test helper is documented in the README and is for
+  disposable VMs only).
 
 ## Verification checklist before claiming "replaces Defender"
 

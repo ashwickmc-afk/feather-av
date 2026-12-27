@@ -456,3 +456,394 @@ fn max_depth_limits_the_walk() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+const MARKER_RULE: &str = "rule Cli_Marker {\n  meta:\n    severity = \"malicious\"\n  strings:\n    $a = \"abc\"\n  condition:\n    $a\n}\n";
+
+fn write_rule(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    write(&path, text.as_bytes());
+    path
+}
+
+/// Smallest PE32 image with a zero section table: only `pe_no_sections`.
+fn minimal_pe() -> Vec<u8> {
+    let mut pe = vec![0u8; 0x58 + 224];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    pe[0x44 + 16..0x44 + 18].copy_from_slice(&224u16.to_le_bytes());
+    pe[0x58..0x5A].copy_from_slice(&0x10bu16.to_le_bytes());
+    pe
+}
+
+fn json_records(output: &Output) -> Vec<serde_json::Value> {
+    stdout(output)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid JSON record"))
+        .collect()
+}
+
+#[test]
+fn rules_detect_a_file_with_an_unrelated_database() {
+    let dir = scratch_dir("rules-detect");
+    let db = dir.join("hashes.txt");
+    let rules = write_rule(&dir, "marker.yar", MARKER_RULE);
+    let sample = dir.join("sample.bin");
+    write(&db, format!("{UNRELATED} unrelated\n").as_bytes());
+    write(&sample, b"abc");
+
+    let text = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&text), 1, "stderr: {}", stderr(&text));
+    let out = stdout(&text);
+    assert!(out.contains("DETECTED"), "got: {out}");
+    assert!(out.contains("Cli_Marker"), "got: {out}");
+    assert!(
+        stderr(&text).contains("loaded 1 rule(s)"),
+        "stderr: {}",
+        stderr(&text)
+    );
+    assert!(
+        stderr(&text).contains("loaded 1 signatures"),
+        "stderr: {}",
+        stderr(&text)
+    );
+
+    let json = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&json), 1, "stderr: {}", stderr(&json));
+    let records = json_records(&json);
+    assert_eq!(records.len(), 2, "records: {records:?}");
+    assert_eq!(records[0]["type"], "result");
+    assert_eq!(records[0]["verdict"], "malicious");
+    assert_eq!(records[0]["sha256"], ABC);
+    assert_eq!(records[0]["detection"]["kind"], "rule");
+    assert_eq!(records[0]["detection"]["name"], "Cli_Marker");
+    assert_eq!(records[1]["detections"], 1);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn rules_lift_the_missing_or_empty_database_refusal() {
+    let dir = scratch_dir("rules-no-db");
+    let rules = write_rule(&dir, "marker.yar", MARKER_RULE);
+    let sample = dir.join("plain.bin");
+    write(&sample, b"benign content");
+
+    let without_db = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&without_db), 0, "stderr: {}", stderr(&without_db));
+    assert!(
+        stdout(&without_db).contains("clean"),
+        "got: {}",
+        stdout(&without_db)
+    );
+    assert!(
+        stderr(&without_db).contains("loaded 1 rule(s)"),
+        "stderr: {}",
+        stderr(&without_db)
+    );
+    assert!(
+        stderr(&without_db).contains("scanning with 1 rule(s) and PE checks only"),
+        "stderr: {}",
+        stderr(&without_db)
+    );
+
+    let empty_db = dir.join("empty.txt");
+    write(&empty_db, b"# no signatures\n");
+    let with_empty_db = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        empty_db.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code(&with_empty_db),
+        0,
+        "stderr: {}",
+        stderr(&with_empty_db)
+    );
+    assert!(
+        stderr(&with_empty_db).contains("database contains no entries"),
+        "stderr: {}",
+        stderr(&with_empty_db)
+    );
+    assert!(
+        stderr(&with_empty_db).contains("scanning with 1 rule(s) and PE checks only"),
+        "stderr: {}",
+        stderr(&with_empty_db)
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn rules_allow_a_missing_database_path_and_still_detect() {
+    let dir = scratch_dir("rules-missing-db-path");
+    let rules = write_rule(&dir, "marker.yar", MARKER_RULE);
+    let sample = dir.join("sample.bin");
+    write(&sample, b"abc");
+    let missing = dir.join("absent.txt");
+
+    let output = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        missing.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("DETECTED"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("Cli_Marker"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("does not exist"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("scanning with 1 rule(s) and PE checks only"),
+        "stderr: {}",
+        stderr(&output)
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn malformed_rules_exit_two_before_scanning() {
+    let dir = scratch_dir("bad-rules");
+    let db = dir.join("hashes.txt");
+    let rules = write_rule(&dir, "bad.yar", "rule Broken {\n");
+    let sample = dir.join("sample.bin");
+    write(&db, format!("{UNRELATED} unrelated\n").as_bytes());
+    write(&sample, b"abc");
+
+    let output = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&output), 2, "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("cannot load detection rules"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("bad.yar"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty(), "stdout: {}", stdout(&output));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn hash_match_beats_a_matching_malicious_rule() {
+    let dir = scratch_dir("hash-wins");
+    let db = dir.join("hashes.txt");
+    let rules = write_rule(&dir, "marker.yar", MARKER_RULE);
+    let sample = dir.join("sample.bin");
+    write(&db, format!("{ABC} hash-label\n").as_bytes());
+    write(&sample, b"abc");
+
+    let output = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let records = json_records(&output);
+    assert_eq!(records[0]["verdict"], "malicious");
+    assert_eq!(records[0]["detection"]["kind"], "hash");
+    assert_eq!(records[0]["detection"]["label"], "hash-label");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn malicious_rule_beats_an_earlier_suspicious_rule() {
+    let dir = scratch_dir("severity");
+    let db = dir.join("hashes.txt");
+    write(&db, format!("{UNRELATED} unrelated\n").as_bytes());
+    let rules = write_rule(
+        &dir,
+        "order.yar",
+        "rule First_Suspicious {\n  strings:\n    $a = \"abc\"\n  condition:\n    $a\n}\n\nrule Second_Malicious {\n  meta:\n    severity = \"malicious\"\n  strings:\n    $a = \"abc\"\n  condition:\n    $a\n}\n",
+    );
+    let sample = dir.join("sample.bin");
+    write(&sample, b"abc");
+
+    let output = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let records = json_records(&output);
+    assert_eq!(records[0]["verdict"], "malicious");
+    assert_eq!(records[0]["detection"]["kind"], "rule");
+    assert_eq!(records[0]["detection"]["name"], "Second_Malicious");
+
+    // A rule without an explicit severity is suspicious, not malicious.
+    let default_rules = write_rule(
+        &dir,
+        "default.yar",
+        "rule Default_Severity {\n  strings:\n    $a = \"unordered\"\n  condition:\n    $a\n}\n",
+    );
+    let other = dir.join("other.bin");
+    write(&other, b"unordered");
+    let output = run(&[
+        "scan",
+        other.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        default_rules.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let records = json_records(&output);
+    assert_eq!(records[0]["verdict"], "suspicious");
+    assert_eq!(records[0]["detection"]["name"], "Default_Severity");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn empty_rules_directory_still_enables_pe_heuristics() {
+    let dir = scratch_dir("pe-rules");
+    let db = dir.join("hashes.txt");
+    write(&db, format!("{UNRELATED} unrelated\n").as_bytes());
+    let rules_dir = dir.join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    let sample = dir.join("tiny.exe");
+    write(&sample, &minimal_pe());
+
+    let output = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("DETECTED"), "got: {text}");
+    assert!(text.contains("pe_no_sections"), "got: {text}");
+    assert!(
+        stderr(&output).contains("loaded 0 rule(s)"),
+        "stderr: {}",
+        stderr(&output)
+    );
+
+    let json = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&json), 1, "stderr: {}", stderr(&json));
+    let records = json_records(&json);
+    assert_eq!(records[0]["verdict"], "suspicious");
+    assert_eq!(records[0]["detection"]["kind"], "rule");
+    assert_eq!(records[0]["detection"]["name"], "pe_no_sections");
+
+    let without_rules = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code(&without_rules),
+        0,
+        "stderr: {}",
+        stderr(&without_rules)
+    );
+    assert!(
+        stdout(&without_rules).contains("clean"),
+        "got: {}",
+        stdout(&without_rules)
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn clean_file_with_rules_loaded_exits_zero() {
+    let dir = scratch_dir("rules-clean");
+    let db = dir.join("hashes.txt");
+    let rules = write_rule(&dir, "marker.yar", MARKER_RULE);
+    let sample = dir.join("plain.bin");
+    write(&db, format!("{UNRELATED} unrelated\n").as_bytes());
+    write(&sample, b"definitely not a sample");
+
+    let output = run(&[
+        "scan",
+        sample.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--rules",
+        rules.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("clean"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("loaded 1 rule(s)"),
+        "stderr: {}",
+        stderr(&output)
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

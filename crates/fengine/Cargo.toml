@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 fcore = { path = "../fcore" }
+fdetect = { path = "../fdetect" }
 fsig = { path = "../fsig" }
 sha2.workspace = true
 

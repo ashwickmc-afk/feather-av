@@ -96,6 +96,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "fcore",
+ "fdetect",
  "fengine",
  "fsig",
  "serde",
@@ -123,6 +124,7 @@ name = "fengine"
 version = "0.1.0"
 dependencies = [
  "fcore",
+ "fdetect",
  "fsig",
  "sha2",
 ]
@@ -132,6 +134,7 @@ name = "fgui"
 version = "0.1.0"
 dependencies = [
  "fcore",
+ "fdetect",
  "fengine",
  "fsig",
 ]

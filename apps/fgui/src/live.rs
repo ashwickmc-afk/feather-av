@@ -1,9 +1,11 @@
 //! User-mode real-time protection.
 //!
 //! A small set of user folders is watched with `ReadDirectoryChangesW`; files
-//! that changed are hashed and checked against the same signature database the
-//! on-demand scanner uses. A match is moved into the recoverable quarantine
-//! [`crate::quarantine`] vault and reported to the UI.
+//! that changed are hashed and checked against the same signature database,
+//! optional rules directory, and PE header heuristics the on-demand scanner
+//! uses. Both the database and the rules are reloaded for each batch. A match
+//! is moved into the recoverable quarantine [`crate::quarantine`] vault and
+//! reported to the UI.
 //!
 //! This is user-mode, post-write protection. It cannot block a write or an
 //! execution before it happens: that needs a signed kernel minifilter, which
@@ -20,8 +22,9 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use fcore::{to_hex, Error as EngineError};
-use fengine::hash_file;
+use fcore::Error as EngineError;
+use fdetect::RuleSet;
+use fengine::Scanner;
 use fsig::SignatureDb;
 
 use crate::events::UiEvent;
@@ -208,6 +211,7 @@ fn run_watcher(
         folders: watchers.len(),
     }));
 
+    let rules_path = settings::rules_dir(&data_dir);
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut alerts: HashMap<PathBuf, (Instant, String)> = HashMap::new();
     let mut retry = RetryQueue::new();
@@ -288,43 +292,22 @@ fn run_watcher(
             }
         }
 
-        // Reload per batch so an edited `hashes.txt` takes effect without a
-        // restart. A broken database is reported once, not per file.
-        let db = match SignatureDb::load_from_path(&db_path) {
-            Ok(db) if !db.is_empty() => {
+        // Reload per batch so an edited `hashes.txt` or rules folder takes
+        // effect without a restart. A broken database or rule file is reported
+        // once, not per file.
+        let scanner = match load_scanner(&db_path, &rules_path) {
+            Ok(scanner) => {
                 if last_idle.take().is_some() {
                     let _ = tx.send(UiEvent::Live(LiveEvent::Resumed));
                 }
-                Some(db)
+                scanner
             }
-            Ok(_) => {
-                report_idle(
-                    &tx,
-                    &mut last_idle,
-                    format!(
-                        "Real-time protection is idle: the database at {} is empty.",
-                        single_line(&db_path.display().to_string())
-                    ),
-                );
-                None
+            Err(message) => {
+                report_idle(&tx, &mut last_idle, message);
+                pending.clear();
+                retry.clear_all();
+                continue;
             }
-            Err(error) => {
-                report_idle(
-                    &tx,
-                    &mut last_idle,
-                    format!(
-                        "Real-time protection is idle: cannot load the database at {} ({error}).",
-                        single_line(&db_path.display().to_string())
-                    ),
-                );
-                None
-            }
-        };
-
-        let Some(db) = db else {
-            pending.clear();
-            retry.clear_all();
-            continue;
         };
 
         let batch: Vec<PathBuf> = pending.drain().collect();
@@ -332,7 +315,7 @@ fn run_watcher(
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            match scan_changed_file(&path, &db, &data_dir, &tx, &mut alerts) {
+            match scan_changed_file(&path, &scanner, &data_dir, &tx, &mut alerts) {
                 ScanOutcome::Done => retry.clear(&path),
                 ScanOutcome::Retry => {
                     retry.schedule(&path, Instant::now());
@@ -580,9 +563,58 @@ fn prune_alerts(alerts: &mut HashMap<PathBuf, (Instant, String)>, now: Instant) 
     }
 }
 
+/// Build a scanner from the database and optional rules folder for one batch.
+///
+/// A missing rules folder means no rules and no PE heuristics. A broken rules
+/// folder is an error, like a broken database: skipping it would hide
+/// detections the operator expects. A missing or empty database is allowed
+/// only when rules are loaded, because PE heuristics still run in that case.
+fn load_scanner(db_path: &Path, rules_path: &Path) -> Result<Scanner, String> {
+    let rules = if rules_path.exists() {
+        match RuleSet::load_from_path(rules_path) {
+            Ok(rules) => Some(rules),
+            Err(error) => {
+                return Err(format!(
+                    "Real-time protection is idle: cannot load detection rules at {} ({error}).",
+                    single_line(&rules_path.display().to_string())
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let rule_count = rules.as_ref().map_or(0, |set| set.len());
+
+    let db = if !db_path.exists() && rule_count > 0 {
+        SignatureDb::new()
+    } else {
+        match SignatureDb::load_from_path(db_path) {
+            Ok(db) => db,
+            Err(error) => {
+                return Err(format!(
+                    "Real-time protection is idle: cannot load the database at {} ({error}).",
+                    single_line(&db_path.display().to_string())
+                ));
+            }
+        }
+    };
+    if db.is_empty() && rule_count == 0 {
+        return Err(format!(
+            "Real-time protection is idle: the database at {} is empty.",
+            single_line(&db_path.display().to_string())
+        ));
+    }
+
+    let mut scanner = Scanner::new(db);
+    if let Some(rules) = rules {
+        scanner = scanner.with_rules(Arc::new(rules));
+    }
+    Ok(scanner)
+}
+
 fn scan_changed_file(
     path: &Path,
-    db: &SignatureDb,
+    scanner: &Scanner,
     data_dir: &Path,
     tx: &Sender<UiEvent>,
     alerts: &mut HashMap<PathBuf, (Instant, String)>,
@@ -601,8 +633,8 @@ fn scan_changed_file(
         return ScanOutcome::Done;
     }
 
-    let digest = match hash_file(path) {
-        Ok((digest, _size)) => digest,
+    let result = match scanner.scan_file(path) {
+        Ok(result) => result,
         // A transient failure (still being written, locked by another process)
         // is retried shortly; a vanished or unsupported path is dropped
         // silently. A live event is never a verdict.
@@ -613,12 +645,17 @@ fn scan_changed_file(
             };
         }
     };
-    let Some(signature) = db.lookup(&digest) else {
+    if !result.verdict.is_detection() {
         return ScanOutcome::Done;
-    };
+    }
 
-    let hex = to_hex(&digest);
-    let label = signature.label().unwrap_or("unknown").to_string();
+    let hex = result.sha256_hex();
+    let label = result
+        .detection
+        .as_ref()
+        .map(|detection| detection.label())
+        .unwrap_or("unknown")
+        .to_string();
 
     // Act first: a match is moved out of its original location into the
     // recoverable vault. This happens even when an earlier failure alert for
@@ -967,10 +1004,24 @@ mod tests {
 
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-    fn test_db(dir: &Path) -> SignatureDb {
+    fn test_scanner(dir: &Path) -> Scanner {
         let db_path = dir.join("hashes.txt");
         std::fs::write(&db_path, format!("{ABC} live-test\n")).expect("write db");
-        SignatureDb::load_from_path(&db_path).expect("load db")
+        let db = SignatureDb::load_from_path(&db_path).expect("load db");
+        Scanner::new(db)
+    }
+
+    const MARKER_RULE: &str = "rule Live_Marker {\n  meta:\n    severity = \"malicious\"\n  strings:\n    $a = \"FEATHER-LIVE-MARKER\"\n  condition:\n    $a\n}\n";
+
+    /// Smallest PE32 image with a zero section table: only `pe_no_sections`.
+    fn minimal_pe() -> Vec<u8> {
+        let mut pe = vec![0u8; 0x58 + 224];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x44 + 16..0x44 + 18].copy_from_slice(&224u16.to_le_bytes());
+        pe[0x58..0x5A].copy_from_slice(&0x10bu16.to_le_bytes());
+        pe
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1053,13 +1104,13 @@ mod tests {
         let data = base.join("data");
         let folder = base.join("Downloads");
         std::fs::create_dir_all(&folder).unwrap();
-        let db = test_db(&base);
+        let scanner = test_scanner(&base);
         let file = folder.join("bad.bin");
         std::fs::write(&file, b"abc").unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut alerts = HashMap::new();
-        scan_changed_file(&file, &db, &data, &tx, &mut alerts);
+        scan_changed_file(&file, &scanner, &data, &tx, &mut alerts);
 
         assert!(!file.exists(), "the original must be moved out");
         let event = rx.try_recv().expect("detection event");
@@ -1098,13 +1149,13 @@ mod tests {
         let data = base.join("data");
         let folder = base.join("Downloads");
         std::fs::create_dir_all(&folder).unwrap();
-        let db = test_db(&base);
+        let scanner = test_scanner(&base);
         let file = folder.join("note.txt");
         std::fs::write(&file, b"benign content").unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut alerts = HashMap::new();
-        scan_changed_file(&file, &db, &data, &tx, &mut alerts);
+        scan_changed_file(&file, &scanner, &data, &tx, &mut alerts);
 
         assert!(file.exists());
         assert_eq!(std::fs::read(&file).unwrap(), b"benign content");
@@ -1164,7 +1215,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let vault = quarantine::vault_dir(&data);
         std::fs::create_dir_all(&vault).unwrap();
-        let db = test_db(&base);
+        let scanner = test_scanner(&base);
         let artifact = folder.join("copy.quarantine");
         let sidecar = folder.join("copy.quarantine.txt");
         let inside = vault.join("held.quarantine");
@@ -1175,7 +1226,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut alerts = HashMap::new();
         for path in [&artifact, &sidecar, &inside] {
-            scan_changed_file(path, &db, &data, &tx, &mut alerts);
+            scan_changed_file(path, &scanner, &data, &tx, &mut alerts);
             assert!(path.exists(), "{} must not be moved", path.display());
         }
         assert!(rx.try_recv().is_err());
@@ -1379,12 +1430,12 @@ mod tests {
         let data = base.join("data");
         let folder = base.join("Downloads");
         std::fs::create_dir_all(&folder).unwrap();
-        let db = test_db(&base);
+        let scanner = test_scanner(&base);
         let missing = folder.join("gone.bin");
         let (tx, rx) = std::sync::mpsc::channel();
         let mut alerts = HashMap::new();
         assert_eq!(
-            scan_changed_file(&missing, &db, &data, &tx, &mut alerts),
+            scan_changed_file(&missing, &scanner, &data, &tx, &mut alerts),
             ScanOutcome::Done
         );
         assert!(rx.try_recv().is_err());
@@ -1400,7 +1451,7 @@ mod tests {
         let data = base.join("data");
         let folder = base.join("Downloads");
         std::fs::create_dir_all(&folder).unwrap();
-        let db = test_db(&base);
+        let scanner = test_scanner(&base);
         let file = folder.join("busy.bin");
         std::fs::write(&file, b"abc").unwrap();
         let guard = std::fs::OpenOptions::new()
@@ -1412,7 +1463,7 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut alerts = HashMap::new();
-        let outcome = scan_changed_file(&file, &db, &data, &tx, &mut alerts);
+        let outcome = scan_changed_file(&file, &scanner, &data, &tx, &mut alerts);
         assert_eq!(outcome, ScanOutcome::Retry);
         assert!(file.exists());
         assert!(
@@ -1422,7 +1473,7 @@ mod tests {
         assert!(!quarantine::vault_dir(&data).exists());
 
         drop(guard);
-        let outcome = scan_changed_file(&file, &db, &data, &tx, &mut alerts);
+        let outcome = scan_changed_file(&file, &scanner, &data, &tx, &mut alerts);
         assert_eq!(outcome, ScanOutcome::Done);
         assert!(!file.exists(), "after unlocking, quarantine succeeds");
         assert!(rx.try_recv().is_ok());
@@ -1439,14 +1490,14 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         // Occupy the vault path with a file so quarantine cannot create it.
         std::fs::write(quarantine::vault_dir(&data), b"not a directory").unwrap();
-        let db = test_db(&base);
+        let scanner = test_scanner(&base);
         let file = folder.join("stuck.bin");
         std::fs::write(&file, b"abc").unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut alerts = HashMap::new();
         assert_eq!(
-            scan_changed_file(&file, &db, &data, &tx, &mut alerts),
+            scan_changed_file(&file, &scanner, &data, &tx, &mut alerts),
             ScanOutcome::Done
         );
         match rx.try_recv().expect("first failure event") {
@@ -1466,7 +1517,7 @@ mod tests {
 
         // Same path and digest within the cooldown: no duplicate alert.
         assert_eq!(
-            scan_changed_file(&file, &db, &data, &tx, &mut alerts),
+            scan_changed_file(&file, &scanner, &data, &tx, &mut alerts),
             ScanOutcome::Done
         );
         assert!(
@@ -1479,7 +1530,7 @@ mod tests {
         std::fs::remove_file(quarantine::vault_dir(&data)).unwrap();
         alerts.insert(file.clone(), (Instant::now(), ABC.to_string()));
         assert_eq!(
-            scan_changed_file(&file, &db, &data, &tx, &mut alerts),
+            scan_changed_file(&file, &scanner, &data, &tx, &mut alerts),
             ScanOutcome::Done
         );
         assert!(!file.exists());
@@ -1525,5 +1576,143 @@ mod tests {
         assert_eq!(alerts.len(), ALERT_CACHE_CAP);
         assert!(!alerts.contains_key(Path::new("fresh-0")));
         assert!(alerts.contains_key(Path::new("fresh-299")));
+    }
+
+    #[test]
+    fn load_scanner_allows_missing_database_when_rules_exist() {
+        let base = scratch("rules-no-db");
+        let data = base.join("data");
+        let folder = base.join("Downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        let rules_dir = settings::rules_dir(&base);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("marker.yar"), MARKER_RULE).unwrap();
+
+        let scanner = load_scanner(&base.join("hashes.txt"), &rules_dir)
+            .expect("rules should allow a missing database");
+        let file = folder.join("marked.bin");
+        std::fs::write(&file, b"xx FEATHER-LIVE-MARKER yy").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut alerts = HashMap::new();
+        assert_eq!(
+            scan_changed_file(&file, &scanner, &data, &tx, &mut alerts),
+            ScanOutcome::Done
+        );
+        assert!(!file.exists(), "rule match must be quarantined");
+        match rx.try_recv().expect("detection event") {
+            UiEvent::Live(LiveEvent::Detection { label, .. }) => {
+                assert_eq!(label, "Live_Marker");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let log = std::fs::read_to_string(data.join("live-log.txt")).expect("live log");
+        assert!(log.contains("Live_Marker"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn load_scanner_rejects_a_malformed_rule_file() {
+        let base = scratch("bad-rules");
+        let rules_dir = settings::rules_dir(&base);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("broken.yar"), "rule Broken {\n").unwrap();
+        std::fs::write(base.join("hashes.txt"), format!("{ABC} live-test\n")).unwrap();
+
+        let Err(error) = load_scanner(&base.join("hashes.txt"), &rules_dir) else {
+            panic!("malformed rules must fail");
+        };
+        assert!(
+            error.contains("cannot load detection rules"),
+            "unexpected error: {error}"
+        );
+        assert!(error.contains("broken.yar"), "unexpected error: {error}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn load_scanner_stays_idle_when_database_is_empty_and_no_rules_exist() {
+        let base = scratch("empty-db");
+        let db_path = base.join("hashes.txt");
+        std::fs::write(&db_path, "# no entries\n").unwrap();
+
+        let Err(error) = load_scanner(&db_path, &settings::rules_dir(&base)) else {
+            panic!("an empty database with no rules must keep live idle");
+        };
+        assert!(error.contains("is empty"), "unexpected error: {error}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn load_scanner_without_rules_runs_hash_only() {
+        let base = scratch("hash-only");
+        let data = base.join("data");
+        let folder = base.join("Downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(base.join("hashes.txt"), format!("{ABC} live-test\n")).unwrap();
+        let rules_dir = settings::rules_dir(&base);
+        let scanner = load_scanner(&base.join("hashes.txt"), &rules_dir)
+            .expect("valid database should load without rules");
+        let file = folder.join("bad.bin");
+        std::fs::write(&file, b"abc").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut alerts = HashMap::new();
+        assert_eq!(
+            scan_changed_file(&file, &scanner, &data, &tx, &mut alerts),
+            ScanOutcome::Done
+        );
+        assert!(!file.exists());
+        match rx.try_recv().expect("detection event") {
+            UiEvent::Live(LiveEvent::Detection { label, .. }) => {
+                assert_eq!(label, "live-test");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn empty_rules_directory_enables_pe_heuristics_in_live_scans() {
+        let base = scratch("live-pe");
+        let data = base.join("data");
+        let folder = base.join("Downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(base.join("hashes.txt"), format!("{ABC} live-test\n")).unwrap();
+        let rules_dir = settings::rules_dir(&base);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        let scanner = load_scanner(&base.join("hashes.txt"), &rules_dir)
+            .expect("empty rules directory should still enable PE checks");
+
+        let pe_file = folder.join("tiny.exe");
+        std::fs::write(&pe_file, minimal_pe()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut alerts = HashMap::new();
+        assert_eq!(
+            scan_changed_file(&pe_file, &scanner, &data, &tx, &mut alerts),
+            ScanOutcome::Done
+        );
+        assert!(!pe_file.exists(), "PE heuristic match must be quarantined");
+        match rx.try_recv().expect("detection event") {
+            UiEvent::Live(LiveEvent::Detection { label, .. }) => {
+                assert_eq!(label, "pe_no_sections");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Without the rules directory the same bytes are not a detection.
+        std::fs::remove_dir_all(&rules_dir).unwrap();
+        let hash_only = load_scanner(&base.join("hashes.txt"), &rules_dir)
+            .expect("valid database should load without rules");
+        let clean_copy = folder.join("plain.exe");
+        std::fs::write(&clean_copy, minimal_pe()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            scan_changed_file(&clean_copy, &hash_only, &data, &tx, &mut alerts),
+            ScanOutcome::Done
+        );
+        assert!(clean_copy.exists(), "no rules directory means no PE checks");
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(&base).ok();
     }
 }

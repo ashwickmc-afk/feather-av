@@ -3,8 +3,10 @@
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use fdetect::RuleSet;
 use fengine::{ScanReport, Scanner, WalkOptions};
 use fsig::SignatureDb;
 use serde::Serialize;
@@ -40,8 +42,15 @@ enum Command {
         path: PathBuf,
 
         /// Signature database of newline-delimited SHA-256 digests.
+        ///
+        /// Optional when --rules is given: the scan then relies on the rules
+        /// and the built-in PE header heuristics.
         #[arg(long, value_name = "FILE")]
         db: Option<PathBuf>,
+
+        /// Rule file or directory of .yar/.yara files. Also enables the built-in PE header heuristics.
+        #[arg(long, value_name = "PATH")]
+        rules: Option<PathBuf>,
 
         /// Emit newline-delimited JSON on stdout.
         #[arg(long)]
@@ -57,8 +66,9 @@ enum Command {
 
         /// Allow scanning with no signatures loaded.
         ///
-        /// Without this flag a scan with no usable database is refused, because
-        /// reporting every file clean is not the same as finding nothing.
+        /// Without this flag a scan with no usable database and no rules is
+        /// refused, because reporting every file clean is not the same as
+        /// finding nothing.
         #[arg(long)]
         allow_empty_db: bool,
     },
@@ -75,11 +85,20 @@ fn main() -> ExitCode {
         Command::Scan {
             path,
             db,
+            rules,
             json,
             quiet,
             max_depth,
             allow_empty_db,
-        } => run_scan(&path, db.as_deref(), json, quiet, max_depth, allow_empty_db),
+        } => run_scan(
+            &path,
+            db.as_deref(),
+            rules.as_deref(),
+            json,
+            quiet,
+            max_depth,
+            allow_empty_db,
+        ),
     };
 
     match outcome {
@@ -114,17 +133,27 @@ fn print_version() -> io::Result<ExitCode> {
 fn run_scan(
     path: &Path,
     db_path: Option<&Path>,
+    rules_path: Option<&Path>,
     json: bool,
     quiet: bool,
     max_depth: usize,
     allow_empty_db: bool,
 ) -> io::Result<ExitCode> {
-    let db = match load_db(db_path, allow_empty_db) {
+    let rules = match load_rules(rules_path) {
+        Ok(rules) => rules,
+        Err(()) => return Ok(ExitCode::from(EXIT_FAILURE)),
+    };
+    let rules_active = rules.is_some();
+    let rule_count = rules.as_ref().map_or(0, |set| set.len());
+    let db = match load_db(db_path, allow_empty_db, rule_count, rules_active) {
         Some(db) => db,
         None => return Ok(ExitCode::from(EXIT_FAILURE)),
     };
 
-    let scanner = Scanner::new(db);
+    let mut scanner = Scanner::new(db);
+    if let Some(rules) = rules {
+        scanner = scanner.with_rules(rules);
+    }
     let report = scanner.scan_path_with(path, &WalkOptions { max_depth });
 
     let stdout = io::stdout();
@@ -168,20 +197,63 @@ fn run_scan(
     Ok(ExitCode::from(exit_code(&report, serialization_failures)))
 }
 
+/// Load the optional rule file or rules directory.
+///
+/// A malformed rule file refuses the scan (`Err(())`) before anything is
+/// printed on stdout. A directory with no rule files is still a valid, empty
+/// rule set: attaching it enables the built-in PE header heuristics.
+fn load_rules(rules_path: Option<&Path>) -> Result<Option<Arc<RuleSet>>, ()> {
+    let Some(path) = rules_path else {
+        return Ok(None);
+    };
+
+    match RuleSet::load_from_path(path) {
+        Ok(rules) => {
+            warn(format_args!(
+                "loaded {} rule(s) from {}",
+                rules.len(),
+                path.display()
+            ));
+            Ok(Some(Arc::new(rules)))
+        }
+        Err(err) => {
+            warn(format_args!("cannot load detection rules: {err}"));
+            Err(())
+        }
+    }
+}
+
+/// Explain that the scan continues with rules and PE checks only.
+fn warn_rules_only(context: &str, rule_count: usize) {
+    warn(format_args!(
+        "{context}; scanning with {rule_count} rule(s) and PE checks only"
+    ));
+}
+
 /// Load and vet the signature database.
 ///
 /// Returns `None` when the scan must be refused. A database with no entries is
-/// rejected unless the operator explicitly accepts a blind scan: `Ok(empty)` is
-/// indistinguishable from "everything is clean" at the exit-code boundary.
-fn load_db(db_path: Option<&Path>, allow_empty_db: bool) -> Option<SignatureDb> {
+/// rejected unless the operator explicitly accepts a blind scan or rules are
+/// loaded: `Ok(empty)` is indistinguishable from "everything is clean" at the
+/// exit-code boundary. When rules are loaded, a missing database path is not an
+/// error either: the rules and PE heuristics still scan every file.
+fn load_db(
+    db_path: Option<&Path>,
+    allow_empty_db: bool,
+    rule_count: usize,
+    rules_active: bool,
+) -> Option<SignatureDb> {
     let Some(path) = db_path else {
-        if allow_empty_db {
-            warn("no --db given and --allow-empty-db set; every file will be reported clean");
-            return Some(SignatureDb::new());
-        }
-        warn("no --db given; refusing to report clean (pass --allow-empty-db to override)");
-        return None;
+        return load_without_path(allow_empty_db, rule_count, rules_active);
     };
+
+    if rule_count > 0 && !path.exists() {
+        warn_rules_only(
+            &format!("signature database {} does not exist", path.display()),
+            rule_count,
+        );
+        return Some(SignatureDb::new());
+    }
 
     let db = match SignatureDb::load_from_path(path) {
         Ok(db) => db,
@@ -204,18 +276,47 @@ fn load_db(db_path: Option<&Path>, allow_empty_db: bool) -> Option<SignatureDb> 
         ));
     }
 
-    if db.is_empty() {
-        if !allow_empty_db {
-            warn(
-                "database contains no entries; refusing to report clean \
-                 (pass --allow-empty-db to override)",
-            );
-            return None;
-        }
-        warn("database contains no entries; every file will be reported clean");
-    }
+    check_empty_db(db, allow_empty_db, rule_count)
+}
 
-    Some(db)
+fn load_without_path(
+    allow_empty_db: bool,
+    rule_count: usize,
+    rules_active: bool,
+) -> Option<SignatureDb> {
+    if rule_count > 0 {
+        warn_rules_only("no --db given", rule_count);
+        return Some(SignatureDb::new());
+    }
+    if allow_empty_db {
+        if rules_active {
+            warn("no --db given and --allow-empty-db set; scanning with PE checks only");
+        } else {
+            warn("no --db given and --allow-empty-db set; every file will be reported clean");
+        }
+        return Some(SignatureDb::new());
+    }
+    warn("no --db given; refusing to report clean (pass --allow-empty-db to override)");
+    None
+}
+
+fn check_empty_db(db: SignatureDb, allow_empty_db: bool, rule_count: usize) -> Option<SignatureDb> {
+    if !db.is_empty() {
+        return Some(db);
+    }
+    if rule_count > 0 {
+        warn_rules_only("database contains no entries", rule_count);
+        return Some(db);
+    }
+    if allow_empty_db {
+        warn("database contains no entries; every file will be reported clean");
+        return Some(db);
+    }
+    warn(
+        "database contains no entries; refusing to report clean \
+         (pass --allow-empty-db to override)",
+    );
+    None
 }
 
 /// Map a completed report to an exit code.

@@ -36,7 +36,8 @@ To build and try the binaries locally, see the "Install and use" section of [`RE
 | --- | --- | --- |
 | `crates/fcore` | Shared verdicts, results, errors, hex encoding; no Windows dependencies | library |
 | `crates/fsig` | Line-delimited SHA-256 signature database parser | library |
-| `crates/fengine` | Directory walker, file hashing, scan reports | library |
+| `crates/fdetect` | YARA-subset rule engine and PE header heuristics; no Windows dependencies | library |
+| `crates/fengine` | Directory walker, file hashing, content analysis, scan reports | library |
 | `apps/fcli` | Command-line scanner | `feather.exe` |
 | `apps/fgui` | Win32 tray app and the opt-in WSC test helper | `feather-app.exe`, `feather-wsc.exe` |
 
@@ -44,7 +45,7 @@ To build and try the binaries locally, see the "Install and use" section of [`RE
 
 - Shadow mode by default. Never auto-disable Defender or tamper protection, never silently register with Windows Security Center, never write under `HKLM` from the tray app, and add no kernel driver.
 - No silent deletion. On-demand scans report only and never remove or quarantine. The user-mode live watcher moves matches into the recoverable quarantine vault and never deletes; across volumes the copy is verified against its SHA-256 before the original is removed.
-- `unsafe` is confined. `fcore`, `fsig`, `fengine`, and `fcli` forbid `unsafe` (see their `Cargo.toml` lints). Raw FFI lives only in `apps/fgui` (primarily `src/win32.rs`). New `unsafe` needs a `// SAFETY:` comment that explains why it is sound.
+- `unsafe` is confined. `fcore`, `fsig`, `fdetect`, `fengine`, and `fcli` forbid `unsafe` (see their `Cargo.toml` lints). Raw FFI lives only in `apps/fgui` (primarily `src/win32.rs`). New `unsafe` needs a `// SAFETY:` comment that explains why it is sound.
 - No panics in GUI production code. Release builds use `panic = "abort"`. Avoid `unwrap`, `expect`, panicking indexing, and unchecked arithmetic in `apps/fgui` code paths that run outside tests; return errors or handle the case explicitly.
 - No console output in the GUI binary. Do not add `print!` or `println!` to the `feather-app` modules (the ones declared in `apps/fgui/src/main.rs`); `feather-app.exe` is a Windows-subsystem binary with no console. `feather-wsc` (`apps/fgui/src/wsc.rs`) is the only console binary and writes through `write!`/`writeln!`.
 - Dependency budget. Do not add a crate without discussing it in an issue first, and never reintroduce `windows-sys`.
