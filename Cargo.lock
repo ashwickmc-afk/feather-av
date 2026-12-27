@@ -112,6 +112,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdetect"
+version = "0.1.0"
+dependencies = [
+ "fcore",
+]
+
+[[package]]
 name = "fengine"
 version = "0.1.0"
 dependencies = [
